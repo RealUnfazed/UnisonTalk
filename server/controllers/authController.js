@@ -1,23 +1,14 @@
-const bcrypt = require('bcryptjs');
 const User = require('../models/User');
 const { serializeUser } = require('../utils/serialize');
 const { establishSession } = require('../utils/session');
+const { verifyPassword } = require('../utils/passwords');
+const { broadcastUserUpdate } = require('../utils/userBroadcast');
+const logger = require('../utils/logger');
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const KEY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const isString = (v) => typeof v === 'string';
-
-// Compared against whenever the account doesn't exist (or has no password,
-// i.e. SSO-only), so a login attempt takes about as long either way —
-// otherwise response time would reveal which usernames are registered.
-const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10);
-
-async function verifyPassword(user, password) {
-  if (user && user.password && password.length <= 128) return user.comparePassword(password);
-  await bcrypt.compare(password.slice(0, 128), DUMMY_HASH);
-  return false;
-}
 
 async function register(req, res) {
   const { username, email, password } = req.body;
@@ -46,7 +37,7 @@ async function register(req, res) {
     if (err && err.code === 11000) return res.status(409).json({ error: 'That username or email is already taken.' });
     throw err;
   }
-  await establishSession(req, user._id.toString());
+  await establishSession(req, user._id.toString(), user.sessionVersion || 0);
   res.status(201).json({ user: serializeUser(user, user._id.toString()) });
 }
 
@@ -59,7 +50,7 @@ async function login(req, res) {
   const matches = await verifyPassword(user, password);
   if (!user || !matches) return res.status(401).json({ error: 'Invalid username or password.' });
 
-  await establishSession(req, user._id.toString());
+  await establishSession(req, user._id.toString(), user.sessionVersion || 0);
   res.json({ user: serializeUser(user, user._id.toString()) });
 }
 
@@ -75,7 +66,7 @@ function logout(req, res) {
 async function me(req, res) {
   if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
   const user = await User.findById(req.session.userId).select('-password').lean();
-  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  if (!user || user.isDeleted || (user.sessionVersion || 0) !== (req.session.sv || 0)) return res.status(401).json({ error: 'Not authenticated' });
   res.json({ user: serializeUser(user, req.session.userId) });
 }
 
@@ -86,7 +77,18 @@ async function updatePublicKey(req, res) {
   if (!isString(publicKey) || publicKey.length > 1024 || !KEY_RE.test(publicKey)) {
     return res.status(400).json({ error: 'publicKey (base64 SPKI) is required.' });
   }
+  const previous = await User.findById(req.session.userId).select('publicKey').lean();
   const user = await User.findByIdAndUpdate(req.session.userId, { publicKey }, { new: true }).select('-password');
+
+  // A DIFFERENT key replacing an earlier one (a new browser, cleared site data
+  // — or something worse) is a security-relevant event: tell the people this
+  // account chats with at once, so their browsers can warn "safety number
+  // changed" instead of finding out at the next reload. A first upload, or
+  // re-uploading the same key, stays quiet.
+  if (previous && previous.publicKey && previous.publicKey !== publicKey) {
+    logger.info('[keys] public key changed', { userId: req.session.userId });
+    await broadcastUserUpdate(req, user);
+  }
   res.json({ user: serializeUser(user, req.session.userId) });
 }
 

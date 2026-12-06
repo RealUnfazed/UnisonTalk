@@ -101,19 +101,69 @@ export async function deriveSharedAesKey(myPrivateKey, theirPublicKey) {
 // Encrypt / decrypt
 // ---------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Key rings
+// ---------------------------------------------------------------------
+// A contact can legitimately change keys (new device, cleared browser data).
+// Messages from before the change were encrypted under keys derived from
+// their OLD public key, so the key for a chat is a ring: the current key
+// first, then the older ones. Decrypting tries each (AES-GCM authenticates,
+// so a wrong key simply fails — it can never "decrypt" to garbage); encrypting
+// always uses the current key.
+//
+// A ring can also be marked send-blocked: the contact's key changed and the
+// person hasn't accepted it yet, so NOTHING may be encrypted to it, but the
+// old keys still read the old history.
+export class PeerKeyChangedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'PeerKeyChangedError';
+  }
+}
+
+export class KeyRing {
+  constructor(keys, { sendBlockedReason = null } = {}) {
+    if (!Array.isArray(keys) || keys.length === 0) throw new Error('A KeyRing needs at least one key');
+    this.keys = keys;
+    this.sendBlockedReason = sendBlockedReason;
+  }
+
+  get current() {
+    return this.keys[0];
+  }
+
+  forEncrypt() {
+    if (this.sendBlockedReason) throw new PeerKeyChangedError(this.sendBlockedReason);
+    return this.current;
+  }
+}
+
+const encryptionKey = (keyOrRing) => (keyOrRing instanceof KeyRing ? keyOrRing.forEncrypt() : keyOrRing);
+
+async function decryptWithAny(keyOrRing, attempt) {
+  const keys = keyOrRing instanceof KeyRing ? keyOrRing.keys : [keyOrRing];
+  let lastError;
+  for (const key of keys) {
+    try {
+      return await attempt(key);
+    } catch (err) {
+      lastError = err; // wrong key for this message: try the next one
+    }
+  }
+  throw lastError;
+}
+
 export async function encryptText(key, plaintext) {
   const iv = randomIv();
   const data = new TextEncoder().encode(plaintext);
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, encryptionKey(key), data);
   return { ciphertext: bufToB64(ciphertext), iv: bufToB64(iv) };
 }
 
 export async function decryptText(key, ciphertextB64, ivB64) {
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: new Uint8Array(b64ToBuf(ivB64)) },
-    key,
-    b64ToBuf(ciphertextB64)
-  );
+  const iv = new Uint8Array(b64ToBuf(ivB64));
+  const ciphertext = b64ToBuf(ciphertextB64);
+  const plainBuf = await decryptWithAny(key, (candidate) => crypto.subtle.decrypt({ name: 'AES-GCM', iv }, candidate, ciphertext));
   return new TextDecoder().decode(plainBuf);
 }
 
@@ -122,14 +172,11 @@ export async function decryptText(key, ciphertextB64, ivB64) {
 // text-encoding size penalty just to travel over the wire.
 export async function encryptBytes(key, arrayBuffer) {
   const iv = randomIv();
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, arrayBuffer);
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, encryptionKey(key), arrayBuffer);
   return { ciphertext, iv: bufToB64(iv) };
 }
 
 export async function decryptBytes(key, ciphertextBuffer, ivB64) {
-  return crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: new Uint8Array(b64ToBuf(ivB64)) },
-    key,
-    ciphertextBuffer
-  );
+  const iv = new Uint8Array(b64ToBuf(ivB64));
+  return decryptWithAny(key, (candidate) => crypto.subtle.decrypt({ name: 'AES-GCM', iv }, candidate, ciphertextBuffer));
 }

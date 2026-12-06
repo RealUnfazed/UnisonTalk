@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { $, el } from '../utils/dom.js';
 import { nameFor, formatRelative } from '../utils/format.js';
 import { loadNotifySettings, saveNotifySettings } from '../utils/notify.js';
+import { safetyNumber, formatSafetyNumber } from '../crypto/fingerprint.js';
 
 const SKIP_REASONS = { not_found: 'no such user', already_member: 'already in the group', blocked: 'you blocked them', privacy: 'their privacy settings' };
 
@@ -32,6 +33,12 @@ export class ProfileController {
       if (other) this.toggleBlock(other.id);
     });
     $('#settings-notify').addEventListener('change', (e) => this.onNotifyToggle(e));
+    $('#contact-verify-btn').addEventListener('click', () => this.toggleVerified());
+    $('#contact-copy-number').addEventListener('click', () => this.copySafetyNumber());
+    $('#contact-accept-key-btn').addEventListener('click', () => this.acceptChangedKey());
+    $('#key-banner-review').addEventListener('click', () => this.openContactInfo());
+    $('#key-banner-accept').addEventListener('click', () => this.acceptChangedKey());
+    $('#pw-change-btn').addEventListener('click', () => this.changePassword());
     // Keep an open member list in step with live membership changes.
     this.state.addEventListener?.('chats:changed', () => {
       const chat = this.state.getActiveChat();
@@ -55,6 +62,9 @@ export class ProfileController {
     const notify = loadNotifySettings();
     $('#settings-notify').checked = notify.enabled && typeof Notification !== 'undefined' && Notification.permission === 'granted';
     $('#settings-notify-preview').checked = notify.previews;
+    $('#pw-current').value = '';
+    $('#pw-new').value = '';
+    $('#pw-message').classList.add('hidden');
     this.loadBlockedList();
     $('#settings-autodownload').value = u.autoDownloadLimitMb ?? 5;
     this.renderAutoLabel();
@@ -254,6 +264,7 @@ export class ProfileController {
     $('#contact-username').textContent = `@${other.username}`;
     $('#contact-status').textContent = other.isOnline ? 'online' : other.lastSeen ? `last seen ${formatRelative(other.lastSeen)}` : 'last seen recently';
     this.renderContactBlock();
+    this.renderContactEncryption();
     $('#contact-modal').classList.remove('hidden');
   }
 
@@ -310,6 +321,101 @@ export class ProfileController {
       });
     } catch {
       list.textContent = 'Could not load blocked people.';
+    }
+  }
+
+  // ----------------------- Secret Chat key verification -----------------------
+
+  // The "End-to-end encryption" section of the contact panel: the safety number
+  // two people compare to be sure nobody swapped keys in between, whether this
+  // contact is verified, and — if their key changed — the choice to accept it.
+  async renderContactEncryption() {
+    const section = $('#contact-encryption');
+    const chat = this.state.getActiveChat();
+    const other = this.contactUser();
+    if (!chat || !chat.isSecret || !other || !other.publicKey) {
+      section.classList.add('hidden');
+      return;
+    }
+    try {
+      const me = this.state.currentUser;
+      const identity = await this.chatController.ensureIdentity();
+      const status = await this.chatController.trust.status(me.id, other.id, other.publicKey);
+      const record = await this.chatController.trust.get(me.id, other.id);
+      // The number for the key in force — or, after a change, for the NEW key the
+      // server is presenting, because that is the one that needs checking.
+      const theirKey = status === 'changed' || !record ? other.publicKey : record.current.publicKey;
+      const digits = await safetyNumber(identity.publicKeyB64, me.id, theirKey, other.id);
+      this.currentSafetyNumber = digits;
+
+      const grid = $('#contact-safety-number');
+      grid.innerHTML = '';
+      formatSafetyNumber(digits).forEach((group) => grid.appendChild(el('span', '', group)));
+
+      const changed = status === 'changed';
+      const verified = !changed && Boolean(record && record.current.verified);
+      const label = $('#contact-key-status');
+      label.textContent = changed ? '⚠ Safety number changed' : verified ? '✓ Verified' : 'Not verified yet';
+      label.className = `text-xs font-semibold mb-2 ${changed ? 'text-ember' : verified ? 'text-harmony' : 'text-slate'}`;
+      $('#contact-key-help').textContent = changed
+        ? `${nameFor(other)}'s encryption key is different from the one you had. They may have switched device or reinstalled — or someone may be intercepting. Compare this number with theirs in person or on a call before accepting.`
+        : 'Compare this number with the one on their screen, in person or on a call. If it matches, nobody has intercepted this chat.';
+      $('#contact-verify-btn').classList.toggle('hidden', changed);
+      $('#contact-verify-btn').textContent = verified ? 'Remove verification' : 'Mark as verified';
+      $('#contact-accept-key-btn').classList.toggle('hidden', !changed);
+      section.classList.remove('hidden');
+    } catch (err) {
+      console.error('Could not show the safety number:', err);
+      section.classList.add('hidden');
+    }
+  }
+
+  async toggleVerified() {
+    const other = this.contactUser();
+    if (!other) return;
+    const me = this.state.currentUser.id;
+    const record = await this.chatController.trust.get(me, other.id);
+    if (!record) return;
+    await this.chatController.trust.setVerified(me, other.id, !record.current.verified);
+    await this.renderContactEncryption();
+  }
+
+  async copySafetyNumber() {
+    if (!this.currentSafetyNumber) return;
+    try {
+      await navigator.clipboard.writeText(formatSafetyNumber(this.currentSafetyNumber).join(' '));
+      $('#contact-copy-number').textContent = 'Copied';
+      setTimeout(() => { $('#contact-copy-number').textContent = 'Copy'; }, 1500);
+    } catch {
+      alert(formatSafetyNumber(this.currentSafetyNumber).join(' '));
+    }
+  }
+
+  async acceptChangedKey() {
+    const chat = this.state.getActiveChat();
+    const other = this.contactUser();
+    if (!chat || !other) return;
+    if (!window.confirm(`Accept ${nameFor(other)}'s new key?\n\nOnly do this if you've compared the safety number with them, or you know they switched device. Messages you send from now on are encrypted to the new key.`)) return;
+    await this.chatController.acceptPeerKey(chat);
+    $('#contact-modal').classList.add('hidden');
+  }
+
+  // ----------------------- password -----------------------
+
+  // Changing the password signs every OTHER device out; this browser stays signed in.
+  async changePassword() {
+    const message = $('#pw-message');
+    const show = (text, ok) => {
+      message.textContent = text;
+      message.className = `text-xs mt-2 ${ok ? 'text-harmony' : 'text-ember'}`;
+    };
+    try {
+      await api.post('/api/auth/password', { currentPassword: $('#pw-current').value, newPassword: $('#pw-new').value });
+      $('#pw-current').value = '';
+      $('#pw-new').value = '';
+      show('Password changed. Every other device was signed out.', true);
+    } catch (err) {
+      show(err.message, false);
     }
   }
 

@@ -25,6 +25,6 @@ describe('validateEnv', () => {
   it('warns (not errors) about proxy and origin settings in production', () => {
     const { errors, warnings } = validateEnv({ NODE_ENV: 'production', SESSION_SECRET: STRONG });
     assert.equal(errors.length, 0);
-    assert.equal(warnings.length, 2);
+    assert.equal(warnings.length, 3); // proxy, origin, and "no email transport: password reset is disabled"
   });
 });

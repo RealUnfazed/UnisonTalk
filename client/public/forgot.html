@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UnisonTalk · Forgot password</title>
+<link rel="icon" href="data:," />
+
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link
+  href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap"
+  rel="stylesheet"
+/>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
+
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="/tailwind-config.js"></script>
+<style>
+  body { font-family: 'Manrope', sans-serif; }
+  .font-display { font-family: 'Space Grotesk', sans-serif; }
+</style>
+</head>
+<body class="bg-mist min-h-screen flex items-center justify-center px-4">
+
+  <div class="w-full max-w-sm">
+    <div class="text-center mb-8">
+      <div class="inline-flex items-center gap-2 text-ink">
+        <i class="fa-solid fa-tower-broadcast text-signal text-2xl"></i>
+        <span class="font-display font-bold text-2xl tracking-tight">UnisonTalk</span>
+      </div>
+    </div>
+    <div class="bg-white rounded-2xl shadow-sm border border-black/5 p-8">
+      <h1 class="font-display font-semibold text-xl text-ink mb-2">Forgot your password?</h1>
+      <p class="text-sm text-slate mb-6">Enter the email address you registered with and we'll send you a link to choose a new one.</p>
+
+      <p id="form-error" class="hidden mb-5 text-sm text-ember bg-ember/10 border border-ember/20 rounded-lg px-3 py-2"></p>
+      <p id="form-done" class="hidden mb-2 text-sm text-ink bg-harmony/10 border border-harmony/20 rounded-lg px-3 py-3"></p>
+
+      <form id="forgot-form" class="space-y-4">
+        <div>
+          <label class="block text-sm font-medium text-ink mb-1.5" for="email">Email</label>
+          <input id="email" name="email" type="email" required autofocus autocomplete="email" class="w-full rounded-lg border border-black/10 px-3.5 py-2.5 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-signal/50 focus:border-signal" placeholder="jane@example.com" />
+        </div>
+        <button type="submit" class="w-full bg-ink text-white font-medium text-sm rounded-lg py-2.5 mt-2 hover:bg-ink-light transition-colors">Send reset link</button>
+      </form>
+    </div>
+
+    <p class="text-center text-sm text-slate mt-6">
+      <a href="/login.html" class="text-ink font-medium hover:text-signal-dark">Back to log in</a>
+    </p>
+  </div>
+
+  <script type="module" src="/src/pages/forgotPage.js"></script>
+</body>
+</html>

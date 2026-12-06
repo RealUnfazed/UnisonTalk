@@ -24,6 +24,15 @@ function validateEnv(env = process.env) {
   if (env.LOG_LEVEL && !['debug', 'info', 'warn', 'error', 'silent'].includes(env.LOG_LEVEL)) {
     warnings.push(`LOG_LEVEL "${env.LOG_LEVEL}" is not one of debug, info, warn, error, silent — using info.`);
   }
+  const prodMode = env.NODE_ENV === 'production';
+  const mail = (env.MAIL_TRANSPORT || '').toLowerCase();
+  if (mail && !['smtp', 'log', 'none'].includes(mail)) errors.push(`MAIL_TRANSPORT must be "smtp", "log" or "none" (got "${env.MAIL_TRANSPORT}").`);
+  if (mail === 'smtp' && !env.SMTP_URL && !env.SMTP_HOST) errors.push('MAIL_TRANSPORT=smtp needs SMTP_URL (or SMTP_HOST).');
+  if (prodMode && mail === 'log') errors.push('MAIL_TRANSPORT=log would write password-reset links into the logs — use "smtp" (or "none") in production.');
+  if (env.APP_URL && !/^https?:\/\/[^\s]+$/.test(env.APP_URL)) errors.push('APP_URL must be a full URL starting with http:// or https://.');
+  if (prodMode && mail === 'smtp' && !env.APP_URL) errors.push('APP_URL is required when email is enabled in production: it is the base of the links in emails.');
+  if (prodMode && !mail) warnings.push('MAIL_TRANSPORT is not set: password reset by email is disabled.');
+
   const driver = (env.STORAGE_DRIVER || 'local').toLowerCase();
   if (!['local', 's3'].includes(driver)) errors.push(`STORAGE_DRIVER must be "local" or "s3" (got "${env.STORAGE_DRIVER}").`);
   if (driver === 's3') {

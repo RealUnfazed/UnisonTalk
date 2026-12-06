@@ -12,6 +12,8 @@ const { setReadMarker, markChatRead } = require('../utils/readState');
 const { blockedBetween, presentableRooms } = require('../utils/blocks');
 const logger = require('../utils/logger');
 const { createPresenceTracker } = require('./presence');
+const { createSocketLimiter } = require('./limits');
+const { sessionIsCurrent } = require('../utils/session');
 const { getStorage } = require('../storage');
 const { attachmentKeyFromUrl } = require('../utils/uploadCleanup');
 
@@ -20,6 +22,14 @@ const isId = (v) => typeof v === 'string' && mongoose.isValidObjectId(v);
 // arrays. Destructuring null in a handler's parameter list throws inside
 // Socket.IO, which is an uncaught exception that takes the server down.
 const asObject = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+
+// Per-user limits on socket events (shared across instances when Redis is configured).
+const limits = {
+  send: createSocketLimiter({ name: 'send', windowMs: 10_000, max: 20 }),
+  typing: createSocketLimiter({ name: 'typing', windowMs: 10_000, max: 60 }),
+  read: createSocketLimiter({ name: 'read', windowMs: 10_000, max: 60 }),
+  join: createSocketLimiter({ name: 'join', windowMs: 10_000, max: 30 }),
+};
 
 function initSockets(io, sessionMiddleware) {
   // Online/offline is decided through the database (atomic flag flips) and a
@@ -35,8 +45,15 @@ function initSockets(io, sessionMiddleware) {
   io.use(wrap(sessionMiddleware));
 
   // Reject the handshake outright if there's no logged-in user on the session.
-  io.use((socket, next) => {
-    if (socket.request.session && socket.request.session.userId) return next();
+  // ...and if that session is no longer current (password changed or reset,
+  // account deleted) — a stale cookie must not reconnect.
+  io.use(async (socket, next) => {
+    try {
+      const { session } = socket.request;
+      if (session && session.userId && (await sessionIsCurrent(session.userId, session.sv || 0))) return next();
+    } catch (err) {
+      logger.error('[socket] session check failed:', err.message);
+    }
     next(new Error('unauthorized'));
   });
 
@@ -79,6 +96,7 @@ async function handleConnection(io, socket, presence) {
     // the whole server down.
     try {
       if (!isId(chatId)) return ack?.({ error: 'chatId is required' });
+      if (!(await limits.join(userId))) return ack?.({ error: 'Slow down a little.' });
       const chat = await Chat.findOne({ _id: chatId, participants: userId }).select('_id');
       if (!chat) return ack?.({ error: 'Not a participant of that chat' });
       socket.join(chatId);
@@ -93,12 +111,16 @@ async function handleConnection(io, socket, presence) {
   // joined — otherwise anyone who knew a chat id could inject events into it.
   socket.on('typing', (payload) => {
     const { chatId } = asObject(payload);
-    if (isId(chatId) && socket.rooms.has(chatId)) socket.to(chatId).emit('typing', { chatId, userId });
+    if (isId(chatId) && socket.rooms.has(chatId)) {
+      limits.typing(userId).then((ok) => ok && socket.to(chatId).emit('typing', { chatId, userId })).catch(() => {});
+    }
   });
 
   socket.on('stop-typing', (payload) => {
     const { chatId } = asObject(payload);
-    if (isId(chatId) && socket.rooms.has(chatId)) socket.to(chatId).emit('stop-typing', { chatId, userId });
+    if (isId(chatId) && socket.rooms.has(chatId)) {
+      limits.typing(userId).then((ok) => ok && socket.to(chatId).emit('stop-typing', { chatId, userId })).catch(() => {});
+    }
   });
 
   // "I've read this chat up to now" — sent when a chat is opened/viewed.
@@ -106,6 +128,7 @@ async function handleConnection(io, socket, presence) {
     const { chatId } = asObject(payload);
     try {
       if (!isId(chatId) || !socket.rooms.has(chatId)) return ack?.({ error: 'Invalid chat' });
+      if (!(await limits.read(userId))) return ack?.({ error: 'Slow down a little.' });
       await markChatRead({ chatId, userId, io });
       ack?.({ ok: true });
     } catch (err) {
@@ -125,6 +148,7 @@ async function handleConnection(io, socket, presence) {
     const { chatId, content, ciphertext, iv, attachment, replyTo } = asObject(payload);
     try {
       if (!isId(chatId)) return ack?.({ error: 'Invalid chat' });
+      if (!(await limits.send(userId))) return ack?.({ error: 'You are sending messages too fast. Please wait a moment.' });
       const chat = await Chat.findOne({ _id: chatId, participants: userId });
       if (!chat) return ack?.({ error: 'Not a participant of that chat' });
 

@@ -55,6 +55,9 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Bumped on password change/reset (and account deletion): every session
+    // created under an older version stops working — see utils/session.js.
+    sessionVersion: { type: Number, default: 0 },
     // Server-relative path to an uploaded profile picture (see
     // controllers/userController.js), or null to fall back to the
     // generated ui-avatars.com avatar — see avatarUrl() below.

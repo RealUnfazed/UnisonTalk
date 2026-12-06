@@ -142,7 +142,7 @@ async function handleCallback(req, res) {
       });
     }
 
-    await establishSession(req, user._id.toString()); // fresh session ID at the moment of login
+    await establishSession(req, user._id.toString(), user.sessionVersion || 0); // fresh session ID at the moment of login
     res.redirect('/');
   } catch (err) {
     logger.error('[sso] callback failed:', err.message);

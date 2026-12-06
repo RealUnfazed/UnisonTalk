@@ -1,10 +1,12 @@
 import { api } from '../api.js';
 import { $ } from '../utils/dom.js';
-import { getSecretChatKey } from '../crypto/chatKeys.js';
+import { getSecretChatKey, forgetChatKey, configurePeerTrust } from '../crypto/chatKeys.js';
 import { encryptText, decryptText, encryptBytes, decryptBytes, b64ToBuf } from '../crypto/webcrypto.js';
 import { getOrCreateIdentity } from '../crypto/identity.js';
 import { formatFileSize, nameFor } from '../utils/format.js';
 import { loadNotifySettings, notificationFor } from '../utils/notify.js';
+import { createPeerTrust } from '../crypto/pinning.js';
+import { loadPeerRecord, savePeerRecord } from '../crypto/keyStore.js';
 
 // The "Controller" in this client-side MVC split: the only layer that
 // talks to AppState (the Model), the Views, the Socket.IO connection, the
@@ -27,6 +29,12 @@ export class ChatController {
     // Secret Chat identity, created lazily on first use — see ensureIdentity().
     this.myIdentity = null;
     this.identityPromise = null;
+
+    // Pinned contact keys for Secret Chats (see crypto/pinning.js), and what each
+    // open Secret Chat's key currently looks like: 'trusted' or 'changed'.
+    this.trust = createPeerTrust({ load: loadPeerRecord, save: savePeerRecord });
+    configurePeerTrust(this.trust);
+    this.trustStates = new Map();
 
     this.oldestLoaded = new Map(); // chatId -> createdAt cursor of oldest message we have
     this.reachedStart = new Set();
@@ -340,6 +348,7 @@ export class ChatController {
       const other = chat.participants.find((p) => p.id !== this.state.currentUser.id);
       $('#blocked-banner-text').textContent = `You blocked ${nameFor(other)}.`;
     }
+    this.applyTrustState(chat); // last: a pending key change keeps the composer locked
   }
 
   // I was removed from a group, left it, or it was deleted: it disappears here.
@@ -371,6 +380,57 @@ export class ChatController {
     };
   }
 
+  // ------------------------------------------------------------------
+  // Secret Chat key pinning
+  // ------------------------------------------------------------------
+
+  // Pins the contact's key the first time it's seen, and notices when the key
+  // the server presents has CHANGED since — before any message is decrypted
+  // or sent. (A change can be innocent: a new device or cleared browser data.
+  // It can also be someone intercepting the chat. Only the person can tell.)
+  async refreshTrustState(chat) {
+    if (!chat.isSecret || chat.isGroup) return;
+    const me = this.state.currentUser.id;
+    const other = chat.participants.find((p) => p.id !== me);
+    if (!other || !other.publicKey) return;
+    try {
+      const { status } = await this.trust.resolve(me, other.id, other.publicKey);
+      const next = status === 'changed' ? 'changed' : 'trusted';
+      if (this.trustStates.get(chat.id) !== next) forgetChatKey(chat.id); // rebuild the key ring with the right send permission
+      this.trustStates.set(chat.id, next);
+    } catch (err) {
+      console.error('Could not check the contact key:', err);
+      return;
+    }
+    if (chat.id === this.state.activeChatId) this.applyTrustState(chat);
+  }
+
+  // Locks the composer and shows the warning while a contact's new key is unaccepted.
+  // (applyBlockState calls this last, so a re-enable after an unblock can't undo it.)
+  applyTrustState(chat) {
+    const changed = chat.isSecret && !chat.isGroup && this.trustStates.get(chat.id) === 'changed';
+    $('#key-banner').classList.toggle('hidden', !changed);
+    if (!changed) return;
+    const other = chat.participants.find((p) => p.id !== this.state.currentUser.id);
+    $('#key-banner-text').textContent = `${nameFor(other)}'s safety number changed.`;
+    const input = $('#message-input');
+    input.disabled = true;
+    input.placeholder = 'Review their new key before sending';
+    const form = input.closest('form');
+    if (form) form.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  }
+
+  async acceptPeerKey(chat) {
+    const me = this.state.currentUser.id;
+    const other = chat && chat.participants.find((p) => p.id !== me);
+    if (!other || !other.publicKey) return;
+    await this.trust.accept(me, other.id, other.publicKey);
+    forgetChatKey(chat.id);
+    this.trustStates.set(chat.id, 'trusted');
+    this.applyBlockState(chat); // re-enables the composer (and re-applies any block)
+    await this.openChat(chat.id); // re-render: messages under the new key can be read now
+  }
+
   async openChat(chatId) {
     this.state.setActiveChat(chatId);
     const chat = this.state.chats.get(chatId);
@@ -379,6 +439,7 @@ export class ChatController {
     this.cancelComposerContext(); // a half-written reply/edit belongs to the previous chat
     this.markRead(chatId);
     this.chat.showActiveChat();
+    await this.refreshTrustState(chat); // pin (first use) or detect a changed key BEFORE any message is decrypted
     this.applyBlockState(chat);
     this.renderSidebar();
     this.chat.renderHeader(chat, this.state.currentUser.id);
@@ -868,6 +929,12 @@ export class ChatController {
 
     this.socket.on('user-updated', (user) => {
       this.state.applyUserUpdate(user);
+      // A contact whose public key just changed: re-check every Secret Chat with them at once.
+      this.state.chats.forEach((secretChat) => {
+        if (secretChat.isSecret && !secretChat.isGroup && secretChat.participants.some((p) => p.id === user.id)) {
+          this.refreshTrustState(secretChat);
+        }
+      });
       const active = this.state.getActiveChat();
       if (active) this.chat.renderHeader(active, this.state.currentUser.id);
     });

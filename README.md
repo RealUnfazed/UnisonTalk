@@ -35,6 +35,7 @@ client/   Framework-free static JS app (its own model/view/controller split).
 - [How the real-time architecture works](#how-the-real-time-architecture-works)
 - [Phasetime SSO (optional)](#phasetime-sso-optional)
 - [Notes & possible extensions](#notes--possible-extensions)
+- [Accounts: password reset & sessions](#accounts-password-reset--sessions)
 - [Groups, blocking & notifications](#groups-blocking--notifications)
 - [Messages, read state & unread counts](#messages-read-state--unread-counts)
 - [Security hardening](#security-hardening)
@@ -180,11 +181,20 @@ For Secret Chats specifically, being upfront about what the encryption does and 
 | Secret Chats have… | Secret Chats do NOT have (yet)… |
 |---|---|
 | Real client-side AES-256-GCM + ECDH encryption | **Forward secrecy** — a compromised long-term key exposes every past message encrypted under it, since there's no ratcheting |
-| A server that only ever stores/routes ciphertext | **Safety-number / key verification UI** — no way to manually confirm someone's public key is really theirs, so a fully compromised, actively malicious server *could* in principle substitute its own key and sit in the middle of a conversation. (A passive server that just logs traffic cannot read anything, regardless.) |
+| A server that only ever stores/routes ciphertext | **Protection from a malicious server at FIRST contact, unless you verify** — contact keys are pinned on first use and any later change blocks sending until you accept it, but the very first key your browser sees is trusted; compare safety numbers to close that gap (see below). A passive server that just logs traffic cannot read anything, regardless. |
 | Encrypted attachments (bytes *and* metadata) | **Group support** — there's no single "other party" to Diffie-Hellman with in a group, so real E2EE groups need per-member key distribution (Signal's "sender keys," or similar); out of scope here, groups are Cloud Chats only |
-| Device-local keys, generated lazily, no setup friction | **Multi-device sync for Secret Chats specifically** — a new browser gets a new key, and Secret Chats from before that point won't decrypt there. This mirrors Telegram's own Secret Chats exactly, and does not affect Cloud Chats at all. |
+| Device-local keys, generated lazily, no setup friction | **Multi-device sync for Secret Chats specifically** — a new browser gets a new key, and Secret Chats from before that point won't decrypt there. This mirrors Telegram's own Secret Chats exactly, and does not affect Cloud Chats at all. (If a *contact* switches device you get a "safety number changed" warning instead of silent breakage, and messages from before the change stay readable on your side.) |
 
-None of this is hidden in the implementation — see the comments at the top of `client/src/crypto/webcrypto.js` for the same list in context.
+### Verifying who you're talking to
+
+The server hands out everyone's public key, so on its own a compromised server could swap one and sit in the middle. Two defences, both in the browser:
+
+- **Key pinning.** The first key your browser sees for a contact is remembered (IndexedDB, per account). If the server later presents a *different* key, the chat shows **"safety number changed"**: sending is locked, nothing is ever encrypted to the new key, and you choose *Review* or *Accept new key*. Old messages stay readable (each contact's earlier keys are kept in a small history, and decryption tries them — AES-GCM authentication means a wrong key can only fail, never produce garbage). A key change is also pushed to the contact's chat partners the moment it happens.
+- **Safety numbers.** Open the contact's panel in a Secret Chat: a 60-digit number (Signal's construction — iterated SHA-512 over each person's key and user id, sorted so both sides see the same digits). Compare it in person or on a call; if it matches, *Mark as verified*. This is what catches a substitution at **first** contact, which pinning alone can't (trust on first use). It's tested against an independent implementation.
+
+Limits to be honest about: verification is manual and per device; a freshly cleared browser re-pins whatever it sees first; there's no QR scanning yet; and none of this adds forward secrecy.
+
+None of the above is hidden in the implementation — see the comments at the top of `client/src/crypto/webcrypto.js` for the same list in context.
 
 ## How the real-time architecture works
 
@@ -199,7 +209,7 @@ This lets a socket connection read `socket.request.session.userId` — the same 
 
 **Rooms model "who should hear this."** Each chat's MongoDB `_id` doubles as a Socket.IO room name. When a user connects, their socket joins a room for every chat they belong to, plus a personal `user:<id>` room used for account-wide notifications (like "you were just added to a new group"). Sending a message becomes: save it to MongoDB (plain for Cloud, ciphertext for Secret), then `io.to(chatId).emit('new-message', ...)` — every connected participant gets it instantly, including the sender's other open tabs.
 
-**Presence uses reference counting, not just connect/disconnect.** A user can have the app open in multiple tabs. `server/sockets/index.js` keeps an in-memory `Map` of `userId -> Set of socket ids` so a user is only marked offline once their *last* tab disconnects — and it does this from the `disconnecting` event (not `disconnect`), because that's the last moment a socket still knows which rooms it belonged to.
+**Presence is decided in the database, not in process memory.** A user can have the app open in several tabs — and, with several server instances, on several servers — so `server/sockets/index.js` flips an `isOnline` flag with an atomic compare-and-set (only the connection that actually changes it announces "online"), and announces "offline" only after a short grace period (`PRESENCE_GRACE_MS`) during which a cluster-wide socket count confirms nothing else is connected. It works from the `disconnecting` event (not `disconnect`) because that's the last moment a socket still knows which rooms it belonged to. See Deployment & operations.
 
 **Typing indicators are deliberately not persisted.** They're pure ephemeral events (`socket.to(chatId).emit('typing', ...)`) with a client-side timeout as a safety net in case a "stop typing" event is ever lost — nothing touches the database for this.
 
@@ -232,14 +242,23 @@ None of this touches Cloud vs. Secret Chats — a Phasetime-authenticated accoun
 - **Privacy:** *show my last seen & online status* (off = others see "last seen recently", no online dot, and no presence events are even broadcast for you) and *let people find me by username* (off = excluded from search; existing chats and exact-username lookups are unaffected).
 - **Media:** an auto-preview size limit (0 turns it off) applied to image attachments in both Cloud and Secret Chats — anything larger waits for an explicit click.
 
-Deliberately simpler than Telegram: no "My Contacts" tier (there's no contacts list to key one off), last-seen privacy isn't reciprocal (hiding yours doesn't hide others' from you), and there's no separate profile-picture or "who can add me to groups" toggle yet. All good candidates for follow-up work.
+Deliberately simpler than Telegram: no "My Contacts" tier (there's no contacts list to key one off), last-seen privacy isn't reciprocal (hiding yours doesn't hide others' from you), and there's no separate profile-picture visibility toggle yet. (A "who can add me to groups" setting does exist — see Groups, blocking & notifications.)
 
 ## Notes & possible extensions
 
-- Cloud Chat attachments and Secret Chat ciphertext both live on local disk (`server/uploads/`) via Multer — fine for learning/dev; swap in S3/Cloud Storage for production.
-- There's no read-receipt/unread-count system yet.
-- There's no way to add a member to an existing group or change a group's membership after creation.
+- Uploads can live on local disk or any S3-compatible store, and Cloud Chat attachments are encrypted at rest — see [File storage](#file-storage). Files are streamed through the server rather than via pre-signed URLs, which costs bandwidth on large downloads.
+- Secret Chats have no forward secrecy, no multi-device support and no encrypted groups yet — see [Security model](#security-model).
+- Groups have a single owner role (no separate admins), no join links and no service messages ("X was added") yet.
 - See [Security model](#security-model) above and [SECURITY.md](./SECURITY.md) for what to review before deploying this publicly.
+
+## Accounts: password reset & sessions
+
+- **Forgot your password?** The log-in page links to a reset flow. A link is emailed that works **once**, expires in **an hour**, and is stored server-side only as a SHA-256 hash. It carries its token in the URL *fragment* (`/reset.html#token=...`), which browsers never send to any server, so it stays out of access logs and `Referer` headers; the page wipes it from the address bar as soon as it's read. Only the newest link works, and a too-short new password doesn't burn it.
+- **No account enumeration:** asking for a reset answers identically — and *before* any lookup, so the timing is the same too — whether or not the address has an account. Requests are rate limited per address and per IP, and those limits apply to every address alike.
+- **Changing or resetting a password signs out every other device** — immediately, on their next request — and closes their open sockets (on every server instance, with Redis). It works through a per-account `sessionVersion`, so nobody is signed out by upgrading. A "your password was changed" email goes out each time. Settings → Password changes it while logged in (current password required; a Phasetime-only account may set its first one).
+- **Configuration:** `MAIL_TRANSPORT=smtp` with `SMTP_URL` (or `SMTP_HOST`…), `MAIL_FROM`, and `APP_URL` (the base of the links in emails). In development the default `log` transport prints emails to the console instead of sending them; it is **refused in production** because those emails contain live links. With no transport configured, password reset answers 503 rather than pretending.
+- **Chat messages are rate limited per user** (20 per 10 seconds; typing, read and join events have their own limits). The counters are shared across instances when `REDIS_URL` is set.
+- **Not yet:** email verification (so anyone can register with someone else's address — which only matters once verification gates something), two-factor authentication, account deletion and data export.
 
 ## Groups, blocking & notifications
 

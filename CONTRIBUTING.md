@@ -74,10 +74,12 @@ Keep them short and in the imperative mood ("Add typing indicator timeout", not 
 If you're looking for a place to start, these are areas the project could use help with:
 
 - End-to-end encrypted group chats (Secret Chats are 1:1 only right now — this needs per-member key distribution, e.g. something like Signal's "sender keys"; a meaningfully bigger undertaking than most items here)
+- Forward secrecy for Secret Chats: a Double Ratchet over the existing P-256 identity keys (needs prekey bundles on the server and per-chat ratchet state in IndexedDB; the pure crypto can be developed and tested in Node)
+- A QR code for the safety number, so two people can verify by scanning each other's screens
 - Multi-device support for Secret Chats (linking a second browser to an existing Secret Chat identity, rather than that browser generating a brand-new key pair — see the "Security model" section in the README for why this is currently a limitation)
-- A read-receipt / unread-count system (`Message` would need a `readBy` array, plus a socket event or two) — for Cloud Chats this is straightforward; for Secret Chats it needs some thought about what metadata is safe to leave unencrypted
+- Per-chat mute for notifications (the per-browser notification setting exists; a per-chat mute needs somewhere to store it, ideally synced per account)
 - Swapping local-disk attachment storage for S3-compatible storage
-- Encrypting Cloud Chat attachment *files* on disk with `CLOUD_ENCRYPTION_KEY` (currently only message text and filenames get this treatment via `server/utils/fieldCrypto.js` — the files themselves in `server/uploads/` are plain, unlike Secret Chat attachments which are ciphertext client-side already)
+- Pre-signed S3 URLs for large attachment downloads (they're currently streamed through the server so access control and decryption stay in one place — see "File storage" in the README)
 - A `CLOUD_ENCRYPTION_KEY` rotation script (decrypt everything under the old key — message text, filenames AND attachment files — and re-encrypt under a new one) — there's currently no way to rotate this key without making existing Cloud Chat messages and attachments unreadable
 - More tests: Socket.IO-level tests (encryption at rest on the message write path, first-message chat visibility, presence privacy) and browser-level tests of the client UI
 - Accessibility passes on the chat UI (keyboard navigation, screen reader labels)

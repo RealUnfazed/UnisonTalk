@@ -1,6 +1,6 @@
 const User = require('../models/User');
-const Chat = require('../models/Chat');
 const { serializeUser } = require('../utils/serialize');
+const { broadcastUserUpdate } = require('../utils/userBroadcast');
 const { deleteStoredAvatar } = require('../utils/uploadCleanup');
 const { getStorage } = require('../storage');
 const { storeAvatar } = require('../utils/avatarStorage');
@@ -65,24 +65,6 @@ async function removeAvatar(req, res) {
   deleteStoredAvatar(getStorage(), previous && previous.avatar);
   await broadcastUserUpdate(req, user);
   res.json({ user: serializeUser(user, req.session.userId) });
-}
-
-// Tells everyone this person already shares a chat with that something
-// about their profile changed — otherwise a new display name or avatar
-// wouldn't show up for anyone else until they happened to refresh.
-async function broadcastUserUpdate(req, updatedUser) {
-  const io = req.app.get('io');
-  if (!io) return;
-
-  const chats = await Chat.find({ participants: updatedUser._id }).select('participants');
-  const recipientIds = new Set();
-  chats.forEach((chat) =>
-    chat.participants.forEach((p) => {
-      const id = p.toString();
-      if (id !== updatedUser._id.toString()) recipientIds.add(id);
-    })
-  );
-  recipientIds.forEach((id) => io.to(`user:${id}`).emit('user-updated', serializeUser(updatedUser, id)));
 }
 
 module.exports = { updateProfile, uploadAvatar, removeAvatar };

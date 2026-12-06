@@ -18,14 +18,19 @@
 import { exportPublicKeyB64, importPublicKeyB64, exportPrivateKeyB64, importPrivateKeyB64 } from './webcrypto.js';
 
 const DB_NAME = 'unisontalk-keys';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // 2 added the pinned-contact-keys store
 const STORE = 'identityKeys';
+const PEER_STORE = 'peerKeys';
 
 function openDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+    // Upgrades must never touch what's already there: the identity key pair is
+    // irreplaceable (losing it silently breaks every Secret Chat on this device).
     req.onupgradeneeded = () => {
-      req.result.createObjectStore(STORE, { keyPath: 'userId' });
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'userId' });
+      if (!db.objectStoreNames.contains(PEER_STORE)) db.createObjectStore(PEER_STORE, { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -79,4 +84,26 @@ export async function loadIdentityKeyPair(userId) {
     console.error('[crypto] stored identity key pair for', userId, 'failed to import:', err);
     return null;
   }
+}
+
+// ---- Pinned contact keys (see crypto/pinning.js) ----------------------------
+// Plain records, keyed "<my user id>:<contact id>".
+export async function loadPeerRecord(id) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(PEER_STORE, 'readonly').objectStore(PEER_STORE).get(id);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function savePeerRecord(record) {
+  const db = await openDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(PEER_STORE, 'readwrite');
+    tx.objectStore(PEER_STORE).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+  });
 }

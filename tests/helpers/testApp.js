@@ -50,7 +50,7 @@ async function startTestApp({ sockets = false, presenceGraceMs = 50 } = {}) {
   } else {
     app.set('io', {
       to: (room) => ({ emit: (event, payload) => emitted.push({ room, event, payload }) }),
-      in: () => ({ socketsJoin() {}, socketsLeave() {} }),
+      in: () => ({ socketsJoin() {}, socketsLeave() {}, disconnectSockets() {} }),
     });
   }
 
